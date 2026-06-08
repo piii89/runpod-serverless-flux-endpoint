@@ -2,10 +2,8 @@ import base64
 import io
 import logging
 import os
-import re
-import shutil
 import traceback
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 import runpod
 from runpod.serverless.utils.rp_cleanup import clean
@@ -15,21 +13,13 @@ from runpod.serverless.utils.rp_validator import validate
 MODEL_ID = os.environ.get("MODEL_ID", "black-forest-labs/FLUX.1-dev")
 HF_TOKEN = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
 
-DEBUG_ERRORS = os.environ.get("DEBUG_ERRORS", "false").lower() == "true"
-RETURN_BASE64 = os.environ.get("RETURN_BASE64", "true").lower() == "true"
-
-ENABLE_LOCAL_SAVE = os.environ.get("ENABLE_LOCAL_SAVE", "false").lower() == "true"
-ENABLE_VOLUME_SAVE = os.environ.get("ENABLE_VOLUME_SAVE", "false").lower() == "true"
-ENABLE_IMAGE_UPLOAD = os.environ.get("ENABLE_IMAGE_UPLOAD", "false").lower() == "true"
-
-USE_RUNPOD_CACHE = os.environ.get("USE_RUNPOD_CACHE", "false").lower() == "true"
+USE_RUNPOD_CACHE = os.environ.get("USE_RUNPOD_CACHE", "true").lower() == "true"
 RUNPOD_HF_CACHE_ROOT = os.environ.get(
     "RUNPOD_HF_CACHE_ROOT",
     "/runpod-volume/huggingface-cache/hub"
 )
 
-TEMP_OUTPUT_DIR = os.environ.get("TEMP_OUTPUT_DIR", "/tmp/runpod_outputs")
-VOLUME_OUTPUT_DIR = os.environ.get("VOLUME_OUTPUT_DIR", "/runpod-volume/outputs")
+DEBUG_ERRORS = os.environ.get("DEBUG_ERRORS", "false").lower() == "true"
 
 pipe = None
 
@@ -75,11 +65,6 @@ INPUT_SCHEMA = {
         "required": False,
         "default": 42,
     },
-    "output_path": {
-        "type": str,
-        "required": False,
-        "default": "",
-    },
 }
 
 
@@ -89,22 +74,18 @@ def setup_logger() -> logging.Logger:
     logger.propagate = False
 
     if not logger.handlers:
-        handler = logging.StreamHandler()
+        stream_handler = logging.StreamHandler()
         formatter = logging.Formatter(
             "%(asctime)s | %(levelname)s | %(message)s",
             datefmt="%Y-%m-%d %H:%M:%S",
         )
-        handler.setFormatter(formatter)
-        logger.addHandler(handler)
+        stream_handler.setFormatter(formatter)
+        logger.addHandler(stream_handler)
 
     return logger
 
 
 logger = setup_logger()
-
-
-def safe_job_id(job_id: str) -> str:
-    return re.sub(r"[^a-zA-Z0-9_.]", "_", job_id or "unknown_job")
 
 
 def get_device() -> str:
@@ -123,42 +104,88 @@ def send_progress(job: Dict[str, Any], message: str) -> None:
 
     try:
         runpod.serverless.progress_update(job, message)
-    except Exception as progress_error:
-        logger.warning("Progress update skipped: %s", progress_error)
+    except Exception as error:
+        logger.warning("Progress update skipped: %s", error)
 
 
 def resolve_runpod_cached_model_path(model_id: str) -> str:
     if "/" not in model_id:
-        raise ValueError(f"MODEL_ID must use the Hugging Face format org/model. Got: {model_id}")
+        raise ValueError(f"MODEL_ID must use org/model format. Got: {model_id}")
+
+    def resolve_from_model_root(model_root: str) -> str | None:
+        refs_main = os.path.join(model_root, "refs", "main")
+        snapshots_dir = os.path.join(model_root, "snapshots")
+
+        if os.path.isfile(refs_main):
+            with open(refs_main, "r", encoding="utf-8") as ref_file:
+                snapshot_hash = ref_file.read().strip()
+
+            candidate = os.path.join(snapshots_dir, snapshot_hash)
+            if os.path.isdir(candidate):
+                return candidate
+
+        if os.path.isdir(snapshots_dir):
+            versions = [
+                item for item in os.listdir(snapshots_dir)
+                if os.path.isdir(os.path.join(snapshots_dir, item))
+            ]
+
+            if versions:
+                versions.sort()
+                return os.path.join(snapshots_dir, versions[0])
+
+        return None
 
     org, name = model_id.split("/", 1)
-    model_root = os.path.join(RUNPOD_HF_CACHE_ROOT, f"models--{org}--{name}")
-    refs_main = os.path.join(model_root, "refs", "main")
-    snapshots_dir = os.path.join(model_root, "snapshots")
+    expected_folder = f"models--{org}--{name}"
+    expected_root = os.path.join(RUNPOD_HF_CACHE_ROOT, expected_folder)
 
-    if os.path.isfile(refs_main):
-        with open(refs_main, "r", encoding="utf-8") as ref_file:
-            snapshot_hash = ref_file.read().strip()
+    resolved = resolve_from_model_root(expected_root)
+    if resolved:
+        return resolved
 
-        candidate = os.path.join(snapshots_dir, snapshot_hash)
-        if os.path.isdir(candidate):
-            return candidate
+    cache_items = []
 
-    if os.path.isdir(snapshots_dir):
-        versions = [
-            item for item in os.listdir(snapshots_dir)
-            if os.path.isdir(os.path.join(snapshots_dir, item))
-        ]
+    if os.path.isdir(RUNPOD_HF_CACHE_ROOT):
+        cache_items = os.listdir(RUNPOD_HF_CACHE_ROOT)
 
-        if versions:
-            versions.sort()
-            return os.path.join(snapshots_dir, versions[0])
+        expected_lower = expected_folder.lower()
 
-    raise RuntimeError(f"Cached model not found for {model_id} in {RUNPOD_HF_CACHE_ROOT}")
+        for item in cache_items:
+            if item.lower() == expected_lower:
+                candidate_root = os.path.join(RUNPOD_HF_CACHE_ROOT, item)
+                resolved = resolve_from_model_root(candidate_root)
+                if resolved:
+                    return resolved
+
+        for item in cache_items:
+            lowered = item.lower()
+
+            if (
+                lowered.startswith("models--")
+                and org.lower() in lowered
+                and name.lower() in lowered
+            ):
+                candidate_root = os.path.join(RUNPOD_HF_CACHE_ROOT, item)
+                resolved = resolve_from_model_root(candidate_root)
+                if resolved:
+                    return resolved
+
+    raise RuntimeError(
+        "Cached model not found. "
+        f"MODEL_ID={model_id}. "
+        f"Cache root={RUNPOD_HF_CACHE_ROOT}. "
+        f"Cache root exists={os.path.isdir(RUNPOD_HF_CACHE_ROOT)}. "
+        f"Expected root={expected_root}. "
+        f"Top level cache items={cache_items[:50]}"
+    )
 
 
 def get_model_source() -> str:
     if USE_RUNPOD_CACHE:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
         cached_path = resolve_runpod_cached_model_path(MODEL_ID)
         logger.info("Using RunPod cached model path: %s", cached_path)
         return cached_path
@@ -234,32 +261,6 @@ def image_to_base64_jpeg(image) -> str:
     return base64.b64encode(buffer.getvalue()).decode("utf-8")
 
 
-def save_image(image, path: str) -> str:
-    output_dir = os.path.dirname(path)
-
-    if output_dir:
-        os.makedirs(output_dir, exist_ok=True)
-
-    image.save(path, format="JPEG", quality=90)
-    return path
-
-
-def upload_image_to_storage(job_id: str, image_path: str) -> Optional[str]:
-    if not ENABLE_IMAGE_UPLOAD:
-        return None
-
-    try:
-        from runpod.serverless.utils import rp_upload
-
-        image_url = rp_upload.upload_image(job_id, image_path)
-        logger.info("Uploaded image to object storage")
-        return image_url
-
-    except Exception as upload_error:
-        logger.error("Image upload failed: %s", upload_error)
-        return None
-
-
 def validate_input(job_input: Dict[str, Any]) -> Dict[str, Any]:
     validation_result = validate(job_input, INPUT_SCHEMA)
 
@@ -273,10 +274,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     import torch
 
     job_id = job.get("id", "unknown_job")
-    safe_id = safe_job_id(job_id)
     job_input = job.get("input", {})
-
-    temp_image_path = os.path.join(TEMP_OUTPUT_DIR, f"{safe_id}.jpg")
 
     logger.info("Received job: %s", job_id)
     logger.info("Input keys: %s", list(job_input.keys()))
@@ -300,7 +298,6 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
         guidance_scale = data["guidance_scale"]
         max_sequence_length = data["max_sequence_length"]
         seed = data["seed"]
-        output_path = data["output_path"]
 
         send_progress(job, "Loading model")
         model = get_pipeline()
@@ -311,7 +308,7 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
 
         send_progress(job, "Generating image")
 
-        generator = torch.Generator(device=device).manual_seed(seed)
+        generator = torch.Generator("cpu").manual_seed(seed)
 
         generation_args = {
             "prompt": prompt,
@@ -328,26 +325,10 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
         result = model(**generation_args)
         image = result.images[0]
 
-        save_image(image, temp_image_path)
-        logger.info("Saved temporary image: %s", temp_image_path)
+        send_progress(job, "Encoding image")
+        image_base64 = image_to_base64_jpeg(image)
 
-        local_output_path = None
-        volume_output_path = None
-        image_url = None
-
-        if ENABLE_LOCAL_SAVE and output_path:
-            local_output_path = save_image(image, output_path)
-            logger.info("Saved local image: %s", local_output_path)
-
-        if ENABLE_VOLUME_SAVE:
-            if os.path.isdir("/runpod-volume"):
-                volume_output_path = os.path.join(VOLUME_OUTPUT_DIR, f"{safe_id}.jpg")
-                save_image(image, volume_output_path)
-                logger.info("Saved image to RunPod volume: %s", volume_output_path)
-            else:
-                logger.warning("ENABLE_VOLUME_SAVE is true, but /runpod-volume does not exist")
-
-        image_url = upload_image_to_storage(job_id, temp_image_path)
+        logger.info("Job completed successfully: %s", job_id)
 
         response = {
             "status": "success",
@@ -360,26 +341,12 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             "guidance_scale": guidance_scale,
             "seed": seed,
             "image_format": "jpeg",
-            "temp_image_path": temp_image_path,
+            "image_base64": image_base64,
         }
 
         if is_flux_model():
             response["max_sequence_length"] = max_sequence_length
 
-        if image_url:
-            response["image_url"] = image_url
-
-        if local_output_path:
-            response["local_output_path"] = local_output_path
-
-        if volume_output_path:
-            response["volume_output_path"] = volume_output_path
-
-        if RETURN_BASE64:
-            send_progress(job, "Encoding image")
-            response["image_base64"] = image_to_base64_jpeg(image)
-
-        logger.info("Job completed successfully: %s", job_id)
         return response
 
     except Exception as error:
@@ -402,14 +369,6 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             logger.info("RunPod cleanup completed")
         except Exception as cleanup_error:
             logger.warning("RunPod cleanup skipped: %s", cleanup_error)
-
-        if not ENABLE_LOCAL_SAVE and not ENABLE_VOLUME_SAVE and ENABLE_IMAGE_UPLOAD:
-            try:
-                if os.path.exists(temp_image_path):
-                    os.remove(temp_image_path)
-                    logger.info("Removed temporary image: %s", temp_image_path)
-            except Exception as temp_cleanup_error:
-                logger.warning("Temporary image cleanup skipped: %s", temp_cleanup_error)
 
 
 if __name__ == "__main__":
