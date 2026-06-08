@@ -45,10 +45,11 @@ def ask(field_name, default, cast=str):
         return default
 
 def get_headers() -> Dict[str, str]:
-    api_key = RUNPOD_API_KEY.strip()
+    # Replace with API key
+    api_key = os.environ.get("RUNPOD_API_KEY")
 
-    if not api_key or api_key == "PASTE_YOUR_RUNPOD_API_KEY_HERE":
-        raise RuntimeError("Please add your RunPod API key to RUNPOD_API_KEY in request.py.")
+    if not api_key:
+        raise RuntimeError("Missing RUNPOD_API_KEY environment variable.")
 
     return {
         "authorization": f"Bearer {api_key}",
