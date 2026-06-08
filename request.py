@@ -8,6 +8,7 @@ from typing import Any, Dict
 
 import requests
 
+RUNPOD_API_KEY = "PASTE_YOUR_RUNPOD_API_KEY_HERE"
 
 ENDPOINT_ID = "japj9k4sdeqckb"
 
@@ -44,11 +45,10 @@ def ask(field_name, default, cast=str):
         return default
 
 def get_headers() -> Dict[str, str]:
-    # Replace with API key
-    api_key = os.environ.get("RUNPOD_API_KEY")
+    api_key = RUNPOD_API_KEY.strip()
 
-    if not api_key:
-        raise RuntimeError("Missing RUNPOD_API_KEY environment variable.")
+    if not api_key or api_key == "PASTE_YOUR_RUNPOD_API_KEY_HERE":
+        raise RuntimeError("Please add your RunPod API key to RUNPOD_API_KEY in request.py.")
 
     return {
         "authorization": f"Bearer {api_key}",
